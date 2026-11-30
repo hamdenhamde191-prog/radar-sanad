@@ -685,8 +685,14 @@ def build_alerts_split(cases_data, db_alerts=None):
 
 if "alert_status" not in st.session_state:
     st.session_state.alert_status = {}
-if "chat_history" not in st.session_state:
-    st.session_state.chat_history = []
+if "chat_questions" not in st.session_state:
+    st.session_state.chat_questions = []
+
+def _norm_key(code, disease_ar):
+    return (str(code or "").strip().upper(), str(disease_ar or "").strip())
+
+def _norm_dist_key(district, disease_ar):
+    return (str(district or "").strip(), str(disease_ar or "").strip())
 
 # ==============================================================================
 # 6. القائمة الجانبية (منظمة ونظيفة: المصدر + الفلاتر + إعدادات الخريطة)
@@ -791,7 +797,7 @@ def render_dashboard():
             st.markdown("""
             <div class="step-chip">
                 <b>3) شاهد النتيجة لحظياً هنا</b><br>
-                اضغط زر <b>«🔄 تحديث البيانات الآن»</b> لترى البلاغ على الخريطة، وجرّب تأكيد تنبيه لنقله إلى الأرشيف.
+                اضغط زر <b>«🔄 تحديث البيانات الآن»</b> لترى البلاغ على الخريطة، وجرّب تأكيد أو استبعاد تنبيه ليزال فوراً من الخريطة وينتقل للأرشيف.
             </div>
             """, unsafe_allow_html=True)
 
@@ -801,51 +807,100 @@ def render_dashboard():
 
     cases_df = df[df["disease"].astype(str).str.lower() != "none"].copy()
 
-    # نقل فلاتر المحافظة والمرض إلى القائمة الجانبية ليبقى الوجه الرئيسي مرتباً وغير مزدحم
-    with st.sidebar:
-        st.divider()
-        st.subheader("🎯 تصفية البيانات")
-        all_govs = ["جميع المحافظات"] + sorted([g for g in cases_df["gov"].dropna().unique().tolist() if g not in ["غير محدد", ""]])
-        all_diseases = ["جميع الأمراض"] + sorted(cases_df["disease_ar"].dropna().unique().tolist())
-        selected_gov = st.selectbox("المحافظة:", all_govs, key="gov_filter")
-        selected_disease = st.selectbox("المرض:", all_diseases, key="dis_filter")
+    # ==========================================================================
+    # حساب التنبيهات عالمياً أولاً ثم ربط حالة الأرشيف بكل الحالات في اللوحة
+    # ==========================================================================
+    all_valid_alerts_global, pending_loc_alerts = build_alerts_split(cases_df, db_alerts)
 
-    filtered_cases = cases_df.copy()
-    if selected_gov != "جميع المحافظات":
-        filtered_cases = filtered_cases[filtered_cases["gov"] == selected_gov]
-    if selected_disease != "جميع الأمراض":
-        filtered_cases = filtered_cases[filtered_cases["disease_ar"] == selected_disease]
-
-    all_valid_alerts, pending_loc_alerts = build_alerts_split(
-        filtered_cases,
-        db_alerts if (selected_gov == "جميع المحافظات" and selected_disease == "جميع الأمراض") else None
-    )
-
-    # فصل التنبيهات فعلياً إلى «نشطة» و«أرشيف المعالجة»
-    active_alerts = []
-    archived_alerts = []
-    for a in all_valid_alerts:
+    active_alerts_global = []
+    archived_alerts_global = []
+    for a in all_valid_alerts_global:
         aid = str(a["id"])
         effective_status = st.session_state.alert_status.get(aid, a.get("status_raw", "new"))
         a["effective_status"] = effective_status
         if effective_status in ARCHIVED_STATUSES:
-            archived_alerts.append(a)
+            archived_alerts_global.append(a)
         else:
-            active_alerts.append(a)
+            active_alerts_global.append(a)
 
-    # 3) بطاقات المؤشرات الأربعة (KPIs)
-    total_cases = int(filtered_cases["count_clean"].sum())
-    total_deaths = int(filtered_cases["deaths_clean"].sum())
-    affected_dists = filtered_cases[~filtered_cases["district_code"].astype(str).str.upper().isin(PENDING_LOC_CODES)]["district_code"].nunique()
+    # بناء مفاتيح الربط بين التنبيهات المؤرشفة والحالات لإزالة كل ما أُرشِف من الخريطة و«اسأل رادار» والمؤشرات
+    active_code_keys = {_norm_key(a["code"], a["disease"]) for a in active_alerts_global}
+    active_dist_keys = {_norm_dist_key(a["district"], a["disease"]) for a in active_alerts_global}
+
+    false_code_keys = {_norm_key(a["code"], a["disease"]) for a in archived_alerts_global if a["effective_status"] == "false_alarm"} - active_code_keys
+    false_dist_keys = {_norm_dist_key(a["district"], a["disease"]) for a in archived_alerts_global if a["effective_status"] == "false_alarm"} - active_dist_keys
+
+    resolved_code_keys = {_norm_key(a["code"], a["disease"]) for a in archived_alerts_global if a["effective_status"] in {"confirmed", "verified"}} - active_code_keys
+    resolved_dist_keys = {_norm_dist_key(a["district"], a["disease"]) for a in archived_alerts_global if a["effective_status"] in {"confirmed", "verified"}} - active_dist_keys
+
+    def _classify_case_status(row):
+        ck = _norm_key(row["district_code"], row["disease_ar"])
+        dk = _norm_dist_key(row["district"], row["disease_ar"])
+        if ck in false_code_keys or dk in false_dist_keys:
+            return "false_alarm"
+        if ck in resolved_code_keys or dk in resolved_dist_keys:
+            return "archived"
+        return "active"
+
+    if not cases_df.empty:
+        cases_df["record_status"] = cases_df.apply(_classify_case_status, axis=1)
+    else:
+        cases_df["record_status"] = pd.Series(dtype="object")
+
+    df["record_status"] = df.apply(
+        lambda r: "none" if str(r["disease"]).lower() == "none" else _classify_case_status(r),
+        axis=1
+    )
+
+    # الحالات النشطة فقط (تستبعد تلقائياً كل التنبيهات المؤرشفة سواء مؤكدة أو تم التحقق منها أو إنذار كاذب)
+    active_cases_df = cases_df[cases_df["record_status"] == "active"].copy()
+    archived_resolved_cases_df = cases_df[cases_df["record_status"] == "archived"].copy()
+    false_alarm_cases_df = cases_df[cases_df["record_status"] == "false_alarm"].copy()
+
+    # نقل فلاتر المحافظة والمرض إلى القائمة الجانبية
+    with st.sidebar:
+        st.divider()
+        st.subheader("🎯 تصفية البيانات")
+        filter_source = active_cases_df if not active_cases_df.empty else cases_df
+        all_govs = ["جميع المحافظات"] + sorted([g for g in filter_source["gov"].dropna().unique().tolist() if g not in ["غير محدد", ""]])
+        all_diseases = ["جميع الأمراض"] + sorted(filter_source["disease_ar"].dropna().unique().tolist())
+        selected_gov = st.selectbox("المحافظة:", all_govs, key="gov_filter")
+        selected_disease = st.selectbox("المرض:", all_diseases, key="dis_filter")
+
+    filtered_active_cases = active_cases_df.copy()
+    if selected_gov != "جميع المحافظات":
+        filtered_active_cases = filtered_active_cases[filtered_active_cases["gov"] == selected_gov]
+    if selected_disease != "جميع الأمراض":
+        filtered_active_cases = filtered_active_cases[filtered_active_cases["disease_ar"] == selected_disease]
+
+    def _filter_alert_list(alist):
+        res = alist
+        if selected_gov != "جميع المحافظات":
+            res = [a for a in res if a["gov"] == selected_gov]
+        if selected_disease != "جميع الأمراض":
+            res = [a for a in res if a["disease"] == selected_disease]
+        return res
+
+    active_alerts = _filter_alert_list(active_alerts_global)
+    archived_alerts = _filter_alert_list(archived_alerts_global)
+
+    # 3) بطاقات المؤشرات الأربعة (KPIs) — تعكس الوضع النشط الفعلي بعد استبعاد الأرشيف والإنذارات الكاذبة
+    total_active_cases = int(filtered_active_cases["count_clean"].sum())
+    total_active_deaths = int(filtered_active_cases["deaths_clean"].sum())
+    affected_active_dists = filtered_active_cases[
+        ~filtered_active_cases["district_code"].astype(str).str.upper().isin(PENDING_LOC_CODES)
+    ]["district_code"].nunique()
     red_active_cnt = sum(1 for a in active_alerts if a["level"] == "red")
+    excluded_cases_cnt = int(archived_resolved_cases_df["count_clean"].sum()) + int(false_alarm_cases_df["count_clean"].sum())
 
     k1, k2, k3, k4 = st.columns(4)
     with k1:
+        sub_k1 = f"من أصل {len(filtered_active_cases)} بلاغ نشط" + (f" • {excluded_cases_cnt} حالة في الأرشيف" if excluded_cases_cnt > 0 else "")
         st.markdown(f"""
         <div class="kpi-card">
-            <div class="kpi-label">إجمالي الحالات المشتبهة</div>
-            <div class="kpi-value">{total_cases}</div>
-            <div class="kpi-sub">من أصل {len(filtered_cases)} بلاغ وبائي</div>
+            <div class="kpi-label">الحالات النشطة حالياً</div>
+            <div class="kpi-value">{total_active_cases}</div>
+            <div class="kpi-sub">{sub_k1}</div>
         </div>""", unsafe_allow_html=True)
     with k2:
         st.markdown(f"""
@@ -857,15 +912,15 @@ def render_dashboard():
     with k3:
         st.markdown(f"""
         <div class="kpi-card orange">
-            <div class="kpi-label">الوفيات المبلّغ عنها</div>
-            <div class="kpi-value">{total_deaths}</div>
+            <div class="kpi-label">الوفيات النشطة المبلّغ عنها</div>
+            <div class="kpi-value">{total_active_deaths}</div>
             <div class="kpi-sub">تستدعي استجابة حمراء فورية</div>
         </div>""", unsafe_allow_html=True)
     with k4:
         st.markdown(f"""
         <div class="kpi-card teal">
-            <div class="kpi-label">المديريات المتأثرة</div>
-            <div class="kpi-value">{affected_dists}</div>
+            <div class="kpi-label">المديريات النشطة حالياً</div>
+            <div class="kpi-value">{affected_active_dists}</div>
             <div class="kpi-sub">مربوطة بأكواد OCHA الرسمية</div>
         </div>""", unsafe_allow_html=True)
 
@@ -878,13 +933,13 @@ def render_dashboard():
     ])
 
     # ==========================================================================
-    # التبويب 1: الخريطة الحية + عمود التنبيهات (نشطة / الأرشيف)
+    # التبويب 1: الخريطة الحية (للحالات النشطة فقط) + عمود التنبيهات (نشطة / الأرشيف)
     # ==========================================================================
     with tab1:
         col_map, col_alerts = st.columns([1.95, 1.05], gap="medium")
 
         with col_map:
-            st.subheader("🗺️ خريطة البؤر الوبائية في اليمن")
+            st.subheader("🗺️ خريطة البؤر النشطة في اليمن")
             if "Google" in map_style:
                 m = folium.Map(location=[14.9, 45.8], zoom_start=7, tiles="https://mt1.google.com/vt/lyrs=m&hl=ar&x={x}&y={y}&z={z}", attr="Google Maps")
             elif "Satellite" in map_style:
@@ -897,14 +952,17 @@ def render_dashboard():
                 if a["code"] not in alert_color_by_code or a["level"] == "red":
                     alert_color_by_code[a["code"]] = "#DC2626" if a["level"] == "red" else "#F59E0B"
 
-            valid_geo = filtered_cases.dropna(subset=["lat", "lng"])
-            dist_summary = valid_geo.groupby(["district_code", "district", "gov"]).agg(
-                total_cases=("count_clean", "sum"),
-                total_deaths=("deaths_clean", "sum"),
-                lat=("lat", "mean"),
-                lng=("lng", "mean"),
-                diseases=("disease_ar", lambda x: "، ".join(sorted(set(x))))
-            ).reset_index()
+            valid_geo = filtered_active_cases.dropna(subset=["lat", "lng"])
+            if not valid_geo.empty:
+                dist_summary = valid_geo.groupby(["district_code", "district", "gov"]).agg(
+                    total_cases=("count_clean", "sum"),
+                    total_deaths=("deaths_clean", "sum"),
+                    lat=("lat", "mean"),
+                    lng=("lng", "mean"),
+                    diseases=("disease_ar", lambda x: "، ".join(sorted(set(x))))
+                ).reset_index()
+            else:
+                dist_summary = pd.DataFrame(columns=["district_code", "district", "gov", "total_cases", "total_deaths", "lat", "lng", "diseases"])
 
             if geojson_data and geojson_data.get("features") and geojson_keys.get("pcode"):
                 pcode_k = geojson_keys["pcode"]
@@ -941,7 +999,7 @@ def render_dashboard():
                         {row['district']} — {row['gov']}
                     </div>
                     <b>كود المديرية:</b> {code}<br>
-                    <b>إجمالي الحالات:</b> {row['total_cases']} حالة<br>
+                    <b>الحالات النشطة:</b> {row['total_cases']} حالة<br>
                     <b>الوفيات:</b> {row['total_deaths']}<br>
                     <b>الأمراض المرصودة:</b> {row['diseases']}
                 </div>
@@ -956,7 +1014,7 @@ def render_dashboard():
                 folium.CircleMarker(
                     location=[lat, lng], radius=radius, color="#FFFFFF", weight=2,
                     fill=True, fill_color=color, fill_opacity=0.9,
-                    tooltip=f"{short_name} ({row['gov']}): {row['total_cases']} حالة",
+                    tooltip=f"{short_name} ({row['gov']}): {row['total_cases']} حالة نشطة",
                     popup=folium.Popup(popup_html, max_width=260)
                 ).add_to(m)
 
@@ -990,16 +1048,18 @@ def render_dashboard():
                 border-radius: 10px; border: 1px solid #CBD5E1; box-shadow: 0 2px 10px rgba(0,0,0,0.12);
                 direction: rtl; text-align: right; font-family: Tahoma, Arial; font-size: 11.5px;
             ">
-                <div style="font-weight:bold; margin-bottom:4px; color:#0D2535;">مفتاح الخريطة</div>
+                <div style="font-weight:bold; margin-bottom:4px; color:#0D2535;">مفتاح الخريطة (الحالات النشطة فقط)</div>
                 <div><span style="display:inline-block;width:10px;height:10px;background:#DC2626;border-radius:50%;margin-left:6px;"></span>تنبيه أحمر نشط (حرج / حصبة / وفاة)</div>
                 <div><span style="display:inline-block;width:10px;height:10px;background:#F59E0B;border-radius:50%;margin-left:6px;"></span>تنبيه برتقالي نشط (تفشّي / ضنك)</div>
-                <div><span style="display:inline-block;width:10px;height:10px;background:#2563EB;border-radius:50%;margin-left:6px;"></span>حالات تحت المتابعة / تمت معالجتها</div>
+                <div><span style="display:inline-block;width:10px;height:10px;background:#2563EB;border-radius:50%;margin-left:6px;"></span>حالات نشطة متفرقة تحت المتابعة</div>
             </div>
             """
             m.get_root().html.add_child(folium.Element(legend_html))
             st_folium(m, use_container_width=True, height=510, returned_objects=[])
 
-            # صندوق البلاغات بانتظار تأكيد الموقع (بدل تسرّب NEEDS_CONFIRMATION كتنبيه أحمر)
+            if len(plotted_points) == 0:
+                st.success("✅ لا توجد بؤر نشطة حالياً على الخريطة — جميع التنبيهات تمت معالجتها ونقلها إلى الأرشيف.")
+
             if pending_loc_alerts:
                 st.markdown(f"""
                 <div class="pending-loc-box">
@@ -1047,7 +1107,7 @@ def render_dashboard():
                                 ok, err = update_alert_in_supabase(a["id"], "confirmed")
                                 if not ok:
                                     st.error(f"تعذر الحفظ: {err}")
-                            st.toast(f"✅ تم تأكيد تنبيه {a['district']} ونقله للأرشيف")
+                            st.toast(f"✅ تم تأكيد {a['district']} وإزالته من الخريطة النشطة")
                             st.rerun()
                         if b2.button("تم التحقق", key=f"ver_{aid}", use_container_width=True):
                             st.session_state.alert_status[aid] = "verified"
@@ -1055,7 +1115,7 @@ def render_dashboard():
                                 ok, err = update_alert_in_supabase(a["id"], "verified")
                                 if not ok:
                                     st.error(f"تعذر الحفظ: {err}")
-                            st.toast(f"🔍 تم التحقق من {a['district']} ونقله للأرشيف")
+                            st.toast(f"🔍 تم التحقق من {a['district']} وإزالته من الخريطة النشطة")
                             st.rerun()
                         if b3.button("إنذار كاذب", key=f"fal_{aid}", use_container_width=True):
                             st.session_state.alert_status[aid] = "false_alarm"
@@ -1063,12 +1123,12 @@ def render_dashboard():
                                 ok, err = update_alert_in_supabase(a["id"], "false_alarm")
                                 if not ok:
                                     st.error(f"تعذر الحفظ: {err}")
-                            st.toast(f"❌ تم تصنيف تنبيه {a['district']} كإنذار كاذب ونقله للأرشيف")
+                            st.toast(f"❌ تم استبعاد {a['district']} كإنذار كاذب من الخريطة والإحصاءات")
                             st.rerun()
 
             with sub_arch:
                 if not archived_alerts:
-                    st.info("الأرشيف فارغ حالياً — أي تنبيه تضغط عليه «تأكيد» أو «تم التحقق» أو «إنذار كاذب» سيُحفظ هنا.")
+                    st.info("الأرشيف فارغ حالياً — أي تنبيه تضغط عليه «تأكيد» أو «تم التحقق» أو «إنذار كاذب» سيُزال من الخريطة ويُحفظ هنا.")
                 else:
                     for a in archived_alerts:
                         aid = str(a["id"])
@@ -1082,22 +1142,22 @@ def render_dashboard():
                             <span class="status-pill {pill_cls}">{st_ar}</span>
                         </div>
                         """, unsafe_allow_html=True)
-                        if st.button("↩️ إعادة إلى التنبيهات النشطة", key=f"reopen_{aid}", use_container_width=True):
+                        if st.button("↩️ إعادة إلى الخريطة والتنبيهات النشطة", key=f"reopen_{aid}", use_container_width=True):
                             st.session_state.alert_status[aid] = "new"
                             if a.get("from_db"):
                                 update_alert_in_supabase(a["id"], "new")
-                            st.toast(f"تمت إعادة تنبيه {a['district']} إلى القائمة النشطة")
+                            st.toast(f"تمت إعادة {a['district']} إلى الخريطة والتنبيهات النشطة")
                             st.rerun()
 
     # ==========================================================================
-    # التبويب 2: المنحنى الوبائي + الشفافية الكاملة للبلاغات
+    # التبويب 2: المنحنى الوبائي (للنشط فقط) + الشفافية الكاملة للبلاغات
     # ==========================================================================
     with tab2:
         c_chart1, c_chart2 = st.columns([1.25, 1], gap="medium")
 
         with c_chart1:
-            st.subheader("📈 المنحنى الوبائي اليومي (Epi Curve)")
-            epi = filtered_cases.groupby(["report_date", "disease_ar"])["count_clean"].sum().reset_index()
+            st.subheader("📈 المنحنى الوبائي اليومي للحالات النشطة")
+            epi = filtered_active_cases.groupby(["report_date", "disease_ar"])["count_clean"].sum().reset_index()
             if not epi.empty:
                 fig1 = px.bar(
                     epi, x="report_date", y="count_clean", color="disease_ar",
@@ -1111,12 +1171,14 @@ def render_dashboard():
                     legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5)
                 )
                 st.plotly_chart(fig1, use_container_width=True, config={"displayModeBar": False})
+            else:
+                st.info("لا توجد حالات نشطة حالياً للعرض في المنحنى الوبائي.")
 
         with c_chart2:
-            st.subheader("📍 المديريات الأكثر تسجيلاً للحالات")
-            top_d = filtered_cases[~filtered_cases["district_code"].astype(str).str.upper().isin(PENDING_LOC_CODES)].groupby(
-                ["district", "gov"]
-            )["count_clean"].sum().reset_index().sort_values("count_clean", ascending=True).tail(8)
+            st.subheader("📍 المديريات النشطة الأكثر تسجيلاً")
+            top_d = filtered_active_cases[
+                ~filtered_active_cases["district_code"].astype(str).str.upper().isin(PENDING_LOC_CODES)
+            ].groupby(["district", "gov"])["count_clean"].sum().reset_index().sort_values("count_clean", ascending=True).tail(8)
             if not top_d.empty:
                 top_d["label"] = top_d["district"].astype(str).str.split(" أو ").str[0] + " (" + top_d["gov"].astype(str) + ")"
                 fig2 = px.bar(
@@ -1131,11 +1193,19 @@ def render_dashboard():
                     font=dict(family="Cairo, Arial", size=12)
                 )
                 st.plotly_chart(fig2, use_container_width=True, config={"displayModeBar": False})
+            else:
+                st.info("لا توجد مديريات نشطة حالياً.")
 
         st.divider()
         st.subheader("🔍 الشفافية الكاملة — مسار الذكاء الاصطناعي لكل بلاغ")
+        rec_status_badge = {
+            "active": "🟢 نشط",
+            "archived": "📁 مؤرشف",
+            "false_alarm": "❌ مستبعد (إنذار كاذب)",
+            "none": "ℹ️ بلا حالة"
+        }
         msg_options = [
-            f"بلاغ #{r['msg_id']} | {r['disease_ar']} | {r['district']} ({r['gov']}) — {r['count_clean']} حالة"
+            f"{rec_status_badge.get(r['record_status'], '')} | بلاغ #{r['msg_id']} | {r['disease_ar']} | {r['district']} ({r['gov']}) — {r['count_clean']} حالة"
             for _, r in df.iterrows()
         ]
         chosen_idx = st.selectbox("اختر بلاغاً لاستعراض نصه وبياناته المستخرجة:", range(len(df)), format_func=lambda i: msg_options[i])
@@ -1155,6 +1225,11 @@ def render_dashboard():
             else:
                 st.caption("🎙️ يظهر مشغّل الصوتية تلقائياً عند إرسال البوت لرابط الصوتية المباشر (`raw_audio_url`).")
 
+            if rec["record_status"] == "false_alarm":
+                st.error("❌ هذا البلاغ مرتبط بتنبيه صُنّف كـ «إنذار كاذب» ومستبعد من الخريطة والإحصاءات و«اسأل رادار».")
+            elif rec["record_status"] == "archived":
+                st.success("📁 هذا البلاغ مرتبط بتنبيه تمت معالجته وأرشفته وأُزيل من الخريطة النشطة.")
+
             if pd.notna(rec.get("rumor")) and str(rec.get("rumor")).strip():
                 st.warning(f"📢 شائعة صحية مرصودة: {rec['rumor']}")
             if bool(rec.get("is_duplicate", False)):
@@ -1162,6 +1237,7 @@ def render_dashboard():
 
         with c_right:
             st.markdown("**2️⃣ الاستخراج الذكي وفق تعريفات WHO:**")
+            st.write(f"- **الحالة في النظام:** {rec_status_badge.get(rec['record_status'], 'نشط')}")
             st.write(f"- **المرض المشتبه:** {rec['disease_ar']}")
             st.write(f"- **العدد:** {rec['count_clean'] if pd.notna(rec['count']) else 'ناقص (تفعيل الاستيضاح)'}")
             st.write(f"- **الموقع المذكور:** {rec['location_text'] if pd.notna(rec['location_text']) and str(rec['location_text']).strip() else 'ناقص'}")
@@ -1172,23 +1248,21 @@ def render_dashboard():
             st.write(f"- **درجة ثقة الذكاء الاصطناعي:** **{int(conf * 100)}%**")
             st.progress(conf)
 
-        with st.expander(f"📋 عرض جدول جميع البلاغات ({len(df)} سجلاً)"):
-            st.dataframe(
-                df[["msg_id", "report_date", "disease_ar", "count_clean", "deaths_clean", "district", "gov", "district_code", "urgency", "confidence"]],
-                use_container_width=True,
-                hide_index=True
-            )
+        with st.expander(f"📋 عرض جدول جميع البلاغات ({len(df)} سجلاً — يشمل النشط والأرشيف)"):
+            disp_df = df[["msg_id", "report_date", "record_status", "disease_ar", "count_clean", "deaths_clean", "district", "gov", "district_code", "confidence"]].copy()
+            disp_df["record_status"] = disp_df["record_status"].map(rec_status_badge).fillna(disp_df["record_status"])
+            st.dataframe(disp_df, use_container_width=True, hide_index=True)
 
     # ==========================================================================
-    # التبويب 3: اسأل رادار (محادثة ذكية مباشرة على البيانات الحية — بلا أعطال)
+    # التبويب 3: اسأل رادار (يقرأ من active_cases_df فقط ويحدّث إجاباته لحظياً!)
     # ==========================================================================
     with tab3:
-        st.subheader("💬 اسأل رادار — استعلام فوري مباشر عن الوضع الوبائي")
-        st.caption("اضغط أي سؤال جاهز أو اكتب سؤالك عن أي محافظة أو مرض أو تنبيه، ليحلّل رادار البيانات الحية فوراً:")
+        st.subheader("💬 اسأل رادار — استعلام فوري مباشر عن الحالات النشطة")
+        st.caption("جميع الإجابات والرسوم البيانية تُحسب لحظياً من **الحالات النشطة فقط** بعد استبعاد الأرشيف والإنذارات الكاذبة:")
 
         preset_questions = [
             "ما أخطر 5 مديريات حالياً؟",
-            "ما توزيع الأمراض المسجلة؟",
+            "ما توزيع الأمراض النشطة؟",
             "كم عدد حالات الإسهال المائي؟",
             "كم عدد حالات الحصبة والوفيات؟",
             "ملخص التنبيهات النشطة والأرشيف"
@@ -1201,113 +1275,158 @@ def render_dashboard():
 
         user_q = st.chat_input("اسأل رادار (مثلاً: وضع تعز؟ أو كم حالة ضنك؟ أو أخطر المديريات؟)...")
         question = clicked_q or user_q
+        if question:
+            st.session_state.chat_questions.append(question)
 
+        # نحسب كل إجابة لحظياً من active_cases_df حتى لو أُرشف تنبيه بعد طرح السؤال
         def answer_live_query(q):
             q_clean = q.strip()
-            # 1) سؤال عن محافظة محددة مذكورة في البيانات
-            for gov_name in cases_df["gov"].dropna().unique():
-                if gov_name not in ["اليمن", "غير محدد", ""] and gov_name in q_clean:
-                    sub = cases_df[cases_df["gov"] == gov_name]
-                    tot_c = int(sub["count_clean"].sum())
-                    tot_d = int(sub["deaths_clean"].sum())
-                    by_d = sub.groupby(["district", "disease_ar"])["count_clean"].sum().reset_index()
-                    txt = f"في **{gov_name}** تم رصد **{tot_c} حالة مشتبهة** و**{tot_d} وفاة** عبر **{sub['district'].nunique()} مديرية**."
-                    fig = px.bar(by_d, x="district", y="count_clean", color="disease_ar", color_discrete_map=DISEASE_COLORS,
-                                 labels={"district": "المديرية", "count_clean": "الحالات", "disease_ar": ""}, title=f"توزيع الحالات في {gov_name}")
-                    fig.update_layout(plot_bgcolor="white", paper_bgcolor="white", font=dict(family="Cairo, Arial"))
-                    return txt, fig
+            base = active_cases_df
+            footer_note = f"\n\n*_(محسوب من الحالات النشطة فقط؛ تم استبعاد {len(archived_alerts_global)} تنبيه مؤرشف / إنذار كاذب)_*" if archived_alerts_global else ""
 
-            # 2) أخطر المديريات
-            if any(w in q_clean for w in ["أخطر", "مديريات", "أعلى", "اكثر", "أكثر"]):
-                top5 = cases_df[~cases_df["district_code"].astype(str).str.upper().isin(PENDING_LOC_CODES)].groupby(["district", "gov"])["count_clean"].sum().reset_index().sort_values("count_clean", ascending=False).head(5)
-                lines = [f"- **{r['district']} ({r['gov']})**: {int(r['count_clean'])} حالة" for _, r in top5.iterrows()]
-                txt = "أعلى **5 مديريات** تسجيلاً للحالات المشتبهة حالياً:\n" + "\n".join(lines)
-                fig = px.bar(top5, x="district", y="count_clean", color="gov", text="count_clean",
-                             labels={"district": "المديرية", "count_clean": "الحالات", "gov": "المحافظة"}, title="المديريات الخمس الأكثر خطراً")
-                fig.update_layout(plot_bgcolor="white", paper_bgcolor="white", font=dict(family="Cairo, Arial"))
-                return txt, fig
-
-            # 3) الإسهال المائي / الكوليرا
-            if any(w in q_clean for w in ["إسهال", "اسهال", "كوليرا"]):
-                sub = cases_df[cases_df["disease"].astype(str).str.lower().isin(["awd", "cholera"])]
-                by_d = sub.groupby(["district", "gov"])["count_clean"].sum().reset_index().sort_values("count_clean", ascending=False).head(8)
-                txt = f"إجمالي حالات **الإسهال المائي (اشتباه كوليرا)** هو **{int(sub['count_clean'].sum())} حالة** و**{int(sub['deaths_clean'].sum())} وفاة** في **{sub['district'].nunique()} مديرية**."
-                fig = px.bar(by_d, x="district", y="count_clean", color="gov", text="count_clean",
-                             labels={"district": "المديرية", "count_clean": "الحالات", "gov": "المحافظة"}, title="توزيع الإسهال المائي حسب المديرية")
-                fig.update_layout(plot_bgcolor="white", paper_bgcolor="white", font=dict(family="Cairo, Arial"))
-                return txt, fig
-
-            # 4) الحصبة أو الوفيات
-            if any(w in q_clean for w in ["حصبة", "وفيات", "وفاة"]):
-                measles_df = cases_df[cases_df["disease"].astype(str).str.lower() == "measles"]
-                tot_deaths_all = int(cases_df["deaths_clean"].sum())
+            # 1) سؤال عن الأرشيف أو التنبيهات أو الإنذارات الكاذبة
+            if any(w in q_clean for w in ["تنبيه", "أرشيف", "ارشيف", "إنذار", "انذار", "كاذب", "كاذبة"]):
+                false_cnt_alerts = sum(1 for a in archived_alerts_global if a["effective_status"] == "false_alarm")
+                resolved_cnt_alerts = sum(1 for a in archived_alerts_global if a["effective_status"] in {"confirmed", "verified"})
                 txt = (
-                    f"• **حالات اشتباه الحصبة:** {int(measles_df['count_clean'].sum())} حالة موزعة على {measles_df['district'].nunique()} مديرية (تطلق تنبيهاً فورياً من أول حالة).\n"
-                    f"• **إجمالي الوفيات المبلّغ عنها في النظام:** {tot_deaths_all} وفاة."
-                )
-                by_m = measles_df.groupby(["district", "gov"])["count_clean"].sum().reset_index().sort_values("count_clean", ascending=False)
-                fig = px.bar(by_m, x="district", y="count_clean", color="gov", text="count_clean",
-                             labels={"district": "المديرية", "count_clean": "الحالات", "gov": "المحافظة"}, title="حالات اشتباه الحصبة حسب المديرية") if not by_m.empty else None
-                if fig:
-                    fig.update_layout(plot_bgcolor="white", paper_bgcolor="white", font=dict(family="Cairo, Arial"))
-                return txt, fig
-
-            # 5) التنبيهات والأرشيف
-            if any(w in q_clean for w in ["تنبيه", "أرشيف", "ارشيف", "إنذار"]):
-                txt = (
-                    f"• **التنبيهات النشطة بانتظار القرار:** {len(active_alerts)} تنبيه (منها {red_active_cnt} أحمر حرج).\n"
-                    f"• **التنبيهات المعالجة في الأرشيف:** {len(archived_alerts)} تنبيه.\n"
+                    f"• **التنبيهات النشطة على الخريطة الآن:** {len(active_alerts_global)} تنبيه (منها {sum(1 for a in active_alerts_global if a['level']=='red')} أحمر حرج).\n"
+                    f"• **التنبيهات المؤكدة / المُتحقق منها (مؤرشفة ومُزالة من الخريطة):** {resolved_cnt_alerts} تنبيه ({int(archived_resolved_cases_df['count_clean'].sum())} حالة).\n"
+                    f"• **الإنذارات الكاذبة المستبعدة نهائياً:** {false_cnt_alerts} تنبيه ({int(false_alarm_cases_df['count_clean'].sum())} حالة مستبعدة).\n"
                     f"• **بلاغات بانتظار تأكيد الموقع:** {len(pending_loc_alerts)} بلاغ."
                 )
                 return txt, None
 
-            # 6) الملخص العام لتوزيع الأمراض
-            by_dis = cases_df.groupby("disease_ar")["count_clean"].sum().reset_index().sort_values("count_clean", ascending=False)
-            txt = f"إجمالي الحالات المشتبهة حالياً **{int(by_dis['count_clean'].sum())} حالة** عبر **{affected_dists} مديرية** موزعة كالتالي:"
+            if base.empty:
+                return "✅ لا توجد أي حالات نشطة حالياً — جميع البلاغات والتنبيهات تمت معالجتها وأرشفتها." + footer_note, None
+
+            # 2) سؤال عن محافظة محددة
+            for gov_name in cases_df["gov"].dropna().unique():
+                if gov_name not in ["اليمن", "غير محدد", ""] and gov_name in q_clean:
+                    sub = base[base["gov"] == gov_name]
+                    if sub.empty:
+                        return f"لا توجد حالات نشطة حالياً في **{gov_name}** (جميع بلاغاتها تمت معالجتها أو استبعادها في الأرشيف)." + footer_note, None
+                    tot_c = int(sub["count_clean"].sum())
+                    tot_d = int(sub["deaths_clean"].sum())
+                    by_d = sub.groupby(["district", "disease_ar"])["count_clean"].sum().reset_index()
+                    txt = f"في **{gov_name}** يوجد حالياً **{tot_c} حالة نشطة** و**{tot_d} وفاة** عبر **{sub['district'].nunique()} مديرية**." + footer_note
+                    fig = px.bar(by_d, x="district", y="count_clean", color="disease_ar", color_discrete_map=DISEASE_COLORS,
+                                 labels={"district": "المديرية", "count_clean": "الحالات النشطة", "disease_ar": ""}, title=f"الحالات النشطة في {gov_name}")
+                    fig.update_layout(plot_bgcolor="white", paper_bgcolor="white", font=dict(family="Cairo, Arial"))
+                    return txt, fig
+
+            # 3) أخطر المديريات حالياً (من الحالات النشطة فقط!)
+            if any(w in q_clean for w in ["أخطر", "مديريات", "مناطق", "منطقة", "أعلى", "اكثر", "أكثر", "خطر"]):
+                top5 = base[~base["district_code"].astype(str).str.upper().isin(PENDING_LOC_CODES)].groupby(
+                    ["district", "gov"]
+                )["count_clean"].sum().reset_index().sort_values("count_clean", ascending=False).head(5)
+                if top5.empty:
+                    return "لا توجد مديريات نشطة محددة حالياً." + footer_note, None
+                lines = [f"- **{r['district']} ({r['gov']})**: {int(r['count_clean'])} حالة نشطة" for _, r in top5.iterrows()]
+                txt = "أخطر **5 مديريات نشطة حالياً** (بعد استبعاد الأرشيف والإنذارات الكاذبة):\n" + "\n".join(lines) + footer_note
+                fig = px.bar(top5, x="district", y="count_clean", color="gov", text="count_clean",
+                             labels={"district": "المديرية", "count_clean": "الحالات النشطة", "gov": "المحافظة"}, title="المديريات الخمس الأكثر خطراً (النشطة فقط)")
+                fig.update_layout(plot_bgcolor="white", paper_bgcolor="white", font=dict(family="Cairo, Arial"))
+                return txt, fig
+
+            # 4) الإسهال المائي / الكوليرا
+            if any(w in q_clean for w in ["إسهال", "اسهال", "كوليرا"]):
+                sub = base[base["disease"].astype(str).str.lower().isin(["awd", "cholera"])]
+                if sub.empty:
+                    return "لا توجد حالات نشطة لإسهال مائي حالياً." + footer_note, None
+                by_d = sub.groupby(["district", "gov"])["count_clean"].sum().reset_index().sort_values("count_clean", ascending=False).head(8)
+                txt = f"إجمالي حالات **الإسهال المائي النشطة** هو **{int(sub['count_clean'].sum())} حالة** و**{int(sub['deaths_clean'].sum())} وفاة** في **{sub['district'].nunique()} مديرية**." + footer_note
+                fig = px.bar(by_d, x="district", y="count_clean", color="gov", text="count_clean",
+                             labels={"district": "المديرية", "count_clean": "الحالات النشطة", "gov": "المحافظة"}, title="الإسهال المائي النشط حسب المديرية")
+                fig.update_layout(plot_bgcolor="white", paper_bgcolor="white", font=dict(family="Cairo, Arial"))
+                return txt, fig
+
+            # 5) حمى الضنك أو الملاريا أو الدفتيريا
+            if any(w in q_clean for w in ["ضنك", "ملاريا", "دفتيريا"]):
+                if "ضنك" in q_clean:
+                    target_d, d_label = "dengue", "حمى الضنك"
+                elif "ملاريا" in q_clean:
+                    target_d, d_label = "malaria", "الملاريا"
+                else:
+                    target_d, d_label = "diphtheria", "الدفتيريا"
+                sub = base[base["disease"].astype(str).str.lower() == target_d]
+                if sub.empty:
+                    return f"لا توجد أي حالات نشطة لـ **{d_label}** حالياً (تمت معالجتها أو استبعادها كإنذارات كاذبة)." + footer_note, None
+                by_d = sub.groupby(["district", "gov"])["count_clean"].sum().reset_index().sort_values("count_clean", ascending=False)
+                txt = f"إجمالي حالات **{d_label} النشطة** حالياً هو **{int(sub['count_clean'].sum())} حالة** في **{sub['district'].nunique()} مديرية**." + footer_note
+                fig = px.bar(by_d, x="district", y="count_clean", color="gov", text="count_clean",
+                             labels={"district": "المديرية", "count_clean": "الحالات النشطة", "gov": "المحافظة"}, title=f"حالات {d_label} النشطة حسب المديرية")
+                fig.update_layout(plot_bgcolor="white", paper_bgcolor="white", font=dict(family="Cairo, Arial"))
+                return txt, fig
+
+            # 6) الحصبة أو الوفيات
+            if any(w in q_clean for w in ["حصبة", "وفيات", "وفاة"]):
+                measles_df = base[base["disease"].astype(str).str.lower() == "measles"]
+                tot_deaths_active = int(base["deaths_clean"].sum())
+                txt = (
+                    f"• **حالات اشتباه الحصبة النشطة:** {int(measles_df['count_clean'].sum())} حالة في {measles_df['district'].nunique()} مديرية.\n"
+                    f"• **إجمالي الوفيات النشطة المبلّغ عنها:** {tot_deaths_active} وفاة."
+                ) + footer_note
+                by_m = measles_df.groupby(["district", "gov"])["count_clean"].sum().reset_index().sort_values("count_clean", ascending=False)
+                fig = px.bar(by_m, x="district", y="count_clean", color="gov", text="count_clean",
+                             labels={"district": "المديرية", "count_clean": "الحالات النشطة", "gov": "المحافظة"}, title="حالات اشتباه الحصبة النشطة حسب المديرية") if not by_m.empty else None
+                if fig:
+                    fig.update_layout(plot_bgcolor="white", paper_bgcolor="white", font=dict(family="Cairo, Arial"))
+                return txt, fig
+
+            # 7) الملخص العام لتوزيع الأمراض النشطة
+            by_dis = base.groupby("disease_ar")["count_clean"].sum().reset_index().sort_values("count_clean", ascending=False)
+            active_dists_all = base[~base["district_code"].astype(str).str.upper().isin(PENDING_LOC_CODES)]["district_code"].nunique()
+            txt = f"إجمالي **الحالات النشطة حالياً {int(by_dis['count_clean'].sum())} حالة** عبر **{active_dists_all} مديرية** موزعة كالتالي:" + footer_note
             fig = px.pie(by_dis, names="disease_ar", values="count_clean", color="disease_ar",
-                         color_discrete_map=DISEASE_COLORS, title="التوزيع النسبي للأمراض المرصودة")
+                         color_discrete_map=DISEASE_COLORS, title="التوزيع النسبي للأمراض النشطة")
             fig.update_layout(paper_bgcolor="white", font=dict(family="Cairo, Arial"))
             return txt, fig
 
-        if question:
-            ans_text, ans_chart = answer_live_query(question)
-            st.session_state.chat_history.append({"q": question, "a": ans_text, "chart": ans_chart})
+        if not st.session_state.chat_questions:
+            st.info("💡 اضغط على أحد الأزرار الخمسة أعلاه لتجربة «اسأل رادار» فوراً على الحالات النشطة.")
+        else:
+            if st.button("🗑️ مسح سجل المحادثة", key="clear_chat"):
+                st.session_state.chat_questions = []
+                st.rerun()
 
-        if not st.session_state.chat_history:
-            st.info("💡 اضغط على أحد الأزرار الخمسة أعلاه لتجربة «اسأل رادار» فوراً على بياناتك الحية.")
-
-        for idx, item in enumerate(reversed(st.session_state.chat_history)):
+        for idx, q_text in enumerate(reversed(st.session_state.chat_questions)):
+            ans_text, ans_chart = answer_live_query(q_text)
             with st.chat_message("user"):
-                st.write(item["q"])
+                st.write(q_text)
             with st.chat_message("assistant"):
-                st.markdown(item["a"])
-                if item["chart"] is not None:
-                    st.plotly_chart(item["chart"], use_container_width=True, key=f"chat_chart_{idx}", config={"displayModeBar": False})
+                st.markdown(ans_text)
+                if ans_chart is not None:
+                    st.plotly_chart(ans_chart, use_container_width=True, key=f"chat_chart_{idx}", config={"displayModeBar": False})
 
     # ==========================================================================
-    # التبويب 4: النشرة الوبائية اليومية (SitRep PDF)
+    # التبويب 4: النشرة الوبائية اليومية (SitRep PDF — للحالات النشطة فقط)
     # ==========================================================================
     with tab4:
         st.subheader("📄 النشرة الوبائية اليومية التلقائية (WHO SitRep)")
         today_str = datetime.now().strftime("%Y-%m-%d")
 
+        active_cases_all_cnt = int(active_cases_df["count_clean"].sum())
+        active_deaths_all_cnt = int(active_cases_df["deaths_clean"].sum())
+        active_dists_all_cnt = active_cases_df[~active_cases_df["district_code"].astype(str).str.upper().isin(PENDING_LOC_CODES)]["district_code"].nunique()
+        false_alerts_cnt = sum(1 for a in archived_alerts_global if a["effective_status"] == "false_alarm")
+        resolved_alerts_cnt = sum(1 for a in archived_alerts_global if a["effective_status"] in {"confirmed", "verified"})
+
         st.markdown(f"""
         <div class="section-card" style="border-right: 5px solid #1B4965;">
-            <h4 style="margin-top:0; color:#0D2535;">ملخص تقرير الوضع الوبائي — {today_str}</h4>
+            <h4 style="margin-top:0; color:#0D2535;">ملخص تقرير الوضع الوبائي النشط — {today_str}</h4>
             <ul>
-                <li><b>إجمالي البلاغات المعالجة:</b> {len(df)} بلاغاً.</li>
-                <li><b>إجمالي الحالات المشتبهة:</b> {int(cases_df['count_clean'].sum())} حالة في {affected_dists} مديرية.</li>
-                <li><b>الوفيات المبلّغ عنها:</b> {int(cases_df['deaths_clean'].sum())} وفاة.</li>
-                <li><b>التنبيهات النشطة:</b> {len(active_alerts)} تنبيه (بالإضافة إلى {len(archived_alerts)} تنبيه تمت معالجته في الأرشيف).</li>
+                <li><b>الحالات النشطة المشتبهة:</b> {active_cases_all_cnt} حالة في {active_dists_all_cnt} مديرية.</li>
+                <li><b>الوفيات النشطة المبلّغ عنها:</b> {active_deaths_all_cnt} وفاة.</li>
+                <li><b>التنبيهات النشطة بانتظار الاستجابة:</b> {len(active_alerts_global)} تنبيه.</li>
+                <li><b>الأرشيف:</b> {resolved_alerts_cnt} تنبيه مؤكد/مُتحقق منه • {false_alerts_cnt} إنذار كاذب تم استبعاده نهائياً.</li>
             </ul>
         </div>
         """, unsafe_allow_html=True)
 
-        alerts_for_sitrep = active_alerts if active_alerts else all_valid_alerts
         alerts_rows_html = "".join([
             f"<tr><td>{a['label']}</td><td>{a['district']} ({a['gov']})</td><td>{a['disease']}</td><td>{a['count_display']}</td><td>{STATUS_LABELS.get(a['effective_status'], a['effective_status'])}</td></tr>"
-            for a in alerts_for_sitrep
-        ]) or "<tr><td colspan='5'>لا توجد تنبيهات نشطة حالياً</td></tr>"
+            for a in active_alerts_global
+        ]) or "<tr><td colspan='5'>لا توجد تنبيهات نشطة حالياً (جميع التنبيهات تمت معالجتها في الأرشيف)</td></tr>"
 
         sitrep_html = f"""<!DOCTYPE html>
 <html lang="ar" dir="rtl">
@@ -1335,23 +1454,23 @@ def render_dashboard():
     <p style="margin:5px 0 0 0; opacity:0.9;">التاريخ: {today_str} | طبقة الترصد المجتمعي الداعمة لنظام eIDEWS — فريق سند</p>
   </div>
   <div class="kpis">
-    <div class="kpi"><h2>{int(cases_df['count_clean'].sum())}</h2><p>إجمالي الحالات المشتبهة</p></div>
-    <div class="kpi"><h2>{len(active_alerts)}</h2><p>التنبيهات النشطة</p></div>
-    <div class="kpi"><h2>{int(cases_df['deaths_clean'].sum())}</h2><p>الوفيات المبلّغ عنها</p></div>
-    <div class="kpi"><h2>{affected_dists}</h2><p>المديريات المتأثرة</p></div>
+    <div class="kpi"><h2>{active_cases_all_cnt}</h2><p>الحالات النشطة</p></div>
+    <div class="kpi"><h2>{len(active_alerts_global)}</h2><p>التنبيهات النشطة</p></div>
+    <div class="kpi"><h2>{active_deaths_all_cnt}</h2><p>الوفيات النشطة</p></div>
+    <div class="kpi"><h2>{active_dists_all_cnt}</h2><p>المديريات النشطة</p></div>
   </div>
-  <h2>أولاً: التنبيهات الوبائية والمديريات الأكثر خطراً</h2>
+  <h2>أولاً: التنبيهات النشطة والمديريات الأكثر خطراً</h2>
   <table>
     <tr><th>مستوى الخطر</th><th>المديرية (المحافظة)</th><th>المرض</th><th>الحالات</th><th>الحالة</th></tr>
     {alerts_rows_html}
   </table>
-  <h2>ثانياً: التوصيات الميدانية الفورية</h2>
+  <h2>ثانياً: ملخص المعالجة والأرشيف</h2>
   <ul>
-    <li>توجيه فرق الاستجابة السريعة للمديريات ذات التنبيه الأحمر للتحقق الميداني الفوري.</li>
-    <li>توفير محاليل الإرواء واللقاحات حسب الأولوية الجغرافية الظاهرة في الجدول أعلاه.</li>
-    <li>متابعة البلاغات التي تنتظر تأكيد الموقع والتنسيق مع مكاتب الصحة عبر نظام eIDEWS.</li>
+    <li>التنبيهات المؤكدة أو التي تم التحقق منها ميدانياً: <b>{resolved_alerts_cnt}</b> تنبيه.</li>
+    <li>الإنذارات الكاذبة المستبعدة من الإحصاءات: <b>{false_alerts_cnt}</b> إنذار.</li>
+    <li>البلاغات التي تنتظر تأكيد الموقع عبر حلقة الاستيضاح: <b>{len(pending_loc_alerts)}</b> بلاغ.</li>
   </ul>
-  <div class="note"><b>تنبيه أخلاقي وخصوصية:</b> جميع البيانات الواردة تمثل حالات «اشتباه» تستدعي التحقق الميداني ولا تُعد تشخيصاً طبياً نهائياً، مع إخفاء كامل لهويات المرضى.</div>
+  <div class="note"><b>تنبيه أخلاقي وخصوصية:</b> جميع البيانات الواردة تمثل حالات «اشتباه» نشطة تستدعي التحقق الميداني بعد استبعاد الإنذارات الكاذبة والأرشيف، مع إخفاء كامل لهويات المرضى.</div>
 </body>
 </html>"""
 
