@@ -37,8 +37,10 @@
 
 1. استنساخ المستودع والدخول إليه:
 ```bash
-git clone <رابط-هذا-المستودع>
-cd <اسم-المجلد>
+git clone <https://github.com/hamdenhamde191-prog/radar-sanad.git
+cd <اgit clone https://github.com/hamdenhamde191-prog/radar-sanad.git
+cd radar-sanad
+سم-المجلد>
 ```
 
 2. تثبيت المكتبات المطلوبة:
