@@ -10,7 +10,7 @@
 
 * **لوحة القيادة الحية (Streamlit):** https://radar-sanad-rgzia6jydyxo4qh98ph8j2.streamlit.app/
 * **بوت التبليغ الصوتي (Telegram):** https://t.me/radar_sanad_bot
-* **مستودع البوت والباك إند (Backend & AI):** `[ضع هنا رابط مستودع GitHub الخاص بحسن الصيعري]`
+* **مستودع البوت والباك إند (Backend & AI):** https://github.com/HasanAlsaiaari/radar-sanad-bot
 
 ---
 
@@ -29,7 +29,7 @@
 ## ⚙️ طريقة التشغيل (How to Run)
 
 ### 1. التشغيل المباشر عبر المتصفح (بدون أي تثبيت)
-افتح رابط اللوحة الحية أعلاه مباشرة؛ التطبيق متصل سحابياً بـ Supabase ويحدّث البلاغات الواردة من بوت تيليجرام لحظياً.
+افتح رابط اللوحة الحية أعلاه مباشرة؛ التطبيق متصل سحابياً بـ Supabase عبر متغيرات البيئة الآمنة (`Secrets`) ويحدّث البلاغات الواردة من بوت تيليجرام لحظياً.
 
 ### 2. التشغيل المحلي على جهازك (Local Setup)
 
@@ -37,10 +37,8 @@
 
 1. استنساخ المستودع والدخول إليه:
 ```bash
-git clone <https://github.com/hamdenhamde191-prog/radar-sanad.git
-cd <اgit clone https://github.com/hamdenhamde191-prog/radar-sanad.git
+git clone [https://github.com/hamdenhamde191-prog/radar-sanad.git](https://github.com/hamdenhamde191-prog/radar-sanad.git)
 cd radar-sanad
-سم-المجلد>
 ```
 
 2. تثبيت المكتبات المطلوبة:
@@ -48,7 +46,7 @@ cd radar-sanad
 pip install -r requirements.txt
 ```
 
-3. *(اختياري — للربط بالبث الحي من Supabase)* أنشئ ملف `.env` في المجلد الرئيسي (أو `.streamlit/secrets.toml`) وأضف المفاتيح التالية:
+3. *(اختياري — للربط بالبث الحي من Supabase)* أنشئ ملف `.env` في المجلد الرئيسي (أو `.streamlit/secrets.toml`) وأضف مفاتيح مشروعك على النحو التالي:
 ```toml
 SUPABASE_URL = "https://YOUR_PROJECT.supabase.co"
 SUPABASE_ANON_KEY = "YOUR_SUPABASE_ANON_KEY"
@@ -56,7 +54,7 @@ TABLE_CASES = "cases"
 TABLE_REPORTS = "reports"
 TABLE_ALERTS = "alerts"
 ```
-> **ملاحظة للمقيّم:** في حال التشغيل المحلي دون إعداد مفاتيح Supabase، تعمل اللوحة تلقائياً بوضع التجربة المحلي (`results.csv`) بكامل ميزاتها (الخريطة، التنبيهات والأرشيف، اسأل رادار، والنشرة اليومية).
+> **ملاحظة للمقيّم:** تُحفظ المفاتيح الفعلية بشكل آمن في إعدادات الاستضافة ولا تُرفع في المستودع العام. في حال التشغيل المحلي دون إعداد مفاتيح Supabase، تعمل اللوحة تلقائياً بوضع التجربة المحلي (`results.csv`) بكامل ميزاتها (الخريطة، التنبيهات والأرشيف، اسأل رادار، والنشرة اليومية).
 
 4. تشغيل التطبيق:
 ```bash
